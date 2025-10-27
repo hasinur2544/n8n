@@ -1,4 +1,3 @@
-from queue import Empty
 import multiprocessing
 import traceback
 import textwrap
@@ -7,11 +6,13 @@ import io
 import os
 import sys
 import logging
+import threading
 
 from src.errors import (
     TaskCancelledError,
     TaskKilledError,
     TaskResultMissingError,
+    TaskResultReadError,
     TaskRuntimeError,
     TaskTimeoutError,
     TaskSubprocessFailedError,
@@ -21,6 +22,12 @@ from src.import_validation import validate_module_import
 from src.config.security_config import SecurityConfig
 
 from src.message_types.broker import NodeMode, Items
+from src.message_types.pipe import (
+    PipeMessage,
+    PipeResultMessage,
+    PipeErrorMessage,
+    TaskErrorInfo,
+)
 from src.constants import (
     EXECUTOR_CIRCULAR_REFERENCE_KEY,
     EXECUTOR_USER_OUTPUT_KEY,
@@ -28,16 +35,17 @@ from src.constants import (
     EXECUTOR_PER_ITEM_FILENAME,
     SIGTERM_EXIT_CODE,
     SIGKILL_EXIT_CODE,
+    PIPE_MSG_PREFIX_LENGTH,
 )
 from typing import Any
 
 from multiprocessing.context import ForkServerProcess
-from multiprocessing import shared_memory
 
 logger = logging.getLogger(__name__)
 
 MULTIPROCESSING_CONTEXT = multiprocessing.get_context("forkserver")
 MAX_PRINT_ARGS_ALLOWED = 100
+PIPE_READER_THREAD_JOIN_TIMEOUT = 3.0  # seconds
 
 PrintArgs = list[list[Any]]  # Args to all `print()` calls in a Python code task
 
@@ -52,7 +60,7 @@ class TaskExecutor:
         items: Items,
         security_config: SecurityConfig,
     ):
-        """Create a subprocess for executing a Python code task and a queue for communication."""
+        """Create a subprocess for executing a Python code task and a pipe for communication."""
 
         fn = (
             TaskExecutor._all_items
@@ -60,36 +68,64 @@ class TaskExecutor:
             else TaskExecutor._per_item
         )
 
-        queue = MULTIPROCESSING_CONTEXT.Queue()
+        read_conn, write_conn = MULTIPROCESSING_CONTEXT.Pipe(duplex=False)
+
         process = MULTIPROCESSING_CONTEXT.Process(
             target=fn,
             args=(
                 code,
                 items,
-                queue,
+                write_conn,
                 security_config,
             ),
         )
 
-        return process, queue
+        return process, read_conn, write_conn
 
     @staticmethod
     def execute_process(
         process: ForkServerProcess,
-        queue: multiprocessing.Queue,
+        read_conn,
+        write_conn,
         task_timeout: int,
         continue_on_fail: bool,
-    ) -> tuple[list, PrintArgs, int]:
+    ) -> tuple[Items, PrintArgs, int]:
         """Execute a subprocess for a Python code task."""
 
+        read_fd = read_conn.fileno()
         print_args: PrintArgs = []
+
+        # lists for reader-to-runner comms (each either 0 or 1 msg)
+        pipe_message_list: list[PipeMessage] = []
+        message_size_list: list[int] = []
+        read_error_list: list[Exception] = []
+
+        def read_from_pipe():
+            """Read result from pipe in background thread."""
+
+            try:
+                length_bytes = TaskExecutor._read_exact_bytes(
+                    read_fd, PIPE_MSG_PREFIX_LENGTH
+                )
+                length_int = int.from_bytes(length_bytes, "big")
+                message_size_list.append(length_int)
+                data = TaskExecutor._read_exact_bytes(read_fd, length_int)
+                pipe_message_list.append(json.loads(data.decode("utf-8")))
+            except Exception as e:
+                read_error_list.append(e)
+            finally:
+                read_conn.close()
+
+        pipe_reader = threading.Thread(target=read_from_pipe)
+        pipe_reader.start()
 
         try:
             try:
                 process.start()
-            except (ProcessLookupError, ConnectionError, BrokenPipeError) as e:
-                logger.error(f"Failed to start child process: {e}")
+            except Exception:
                 raise TaskSubprocessFailedError(-1)
+            finally:
+                write_conn.close()
 
             process.join(timeout=task_timeout)
 
@@ -107,40 +143,27 @@ class TaskExecutor:
                 assert process.exitcode is not None
                 raise TaskSubprocessFailedError(process.exitcode)
 
-            try:
-                returned = queue.get_nowait()
-            except Empty:
-                raise TaskResultMissingError()
-            except EOFError as e:
-                logger.error(f"Failed to retrieve results from child process: {e}")
+            pipe_reader.join(timeout=PIPE_READER_THREAD_JOIN_TIMEOUT)
+
+            if read_error_list:
+                raise TaskResultReadError()
+
+            if not pipe_message_list:
                 raise TaskResultMissingError()
 
-            finally:
-                queue.close()
-                queue.join_thread()
+            returned = pipe_message_list[0]
 
             if "error" in returned:
                 raise TaskRuntimeError(returned["error"])
 
-            if "shm_name" not in returned:
+            if "result" not in returned:
                 raise TaskResultMissingError()
 
-            shm_name = returned["shm_name"]
-            shm_size = returned["shm_size"]
-            try:
-                shm = shared_memory.SharedMemory(name=shm_name)
-                try:
-                    json_str = bytes(shm.buf[:shm_size]).decode("utf-8")
-                    result = json.loads(json_str)
-                finally:
-                    shm.close()
-                    shm.unlink()
-            except FileNotFoundError:
-                raise TaskResultMissingError()
-
+            result = returned["result"]
             print_args = returned.get("print_args", [])
+            result_size_bytes = message_size_list[0]
 
-            return result, print_args, shm_size
+            return result, print_args, result_size_bytes
 
         except Exception as e:
             if continue_on_fail:
@@ -169,7 +192,7 @@ class TaskExecutor:
     def _all_items(
         raw_code: str,
         items: Items,
-        queue: multiprocessing.Queue,
+        write_conn,
         security_config: SecurityConfig,
     ):
         """Execute a Python code task in all-items mode."""
@@ -195,16 +218,18 @@ class TaskExecutor:
             exec(compiled_code, globals)
 
             result = globals[EXECUTOR_USER_OUTPUT_KEY]
-            TaskExecutor._put_result(queue, result, print_args)
+            TaskExecutor._put_result(write_conn.fileno(), result, print_args)
 
         except BaseException as e:
-            TaskExecutor._put_error(queue, e, stderr_capture.getvalue(), print_args)
+            TaskExecutor._put_error(
+                write_conn.fileno(), e, stderr_capture.getvalue(), print_args
+            )
 
     @staticmethod
     def _per_item(
         raw_code: str,
         items: Items,
-        queue: multiprocessing.Queue,
+        write_conn,
         security_config: SecurityConfig,
     ):
         """Execute a Python code task in per-item mode."""
@@ -224,7 +249,7 @@ class TaskExecutor:
             filtered_builtins = TaskExecutor._filter_builtins(security_config)
             custom_print = TaskExecutor._create_custom_print(print_args)
 
-            result = []
+            result: Items = []
             for index, item in enumerate(items):
                 globals = {
                     "__builtins__": filtered_builtins,
@@ -248,10 +273,12 @@ class TaskExecutor:
 
                 result.append(item)
 
-            TaskExecutor._put_result(queue, result, print_args)
+            TaskExecutor._put_result(write_conn.fileno(), result, print_args)
 
         except BaseException as e:
-            TaskExecutor._put_error(queue, e, stderr_capture.getvalue(), print_args)
+            TaskExecutor._put_error(
+                write_conn.fileno(), e, stderr_capture.getvalue(), print_args
+            )
 
     @staticmethod
     def _wrap_code(raw_code: str) -> str:
@@ -272,34 +299,27 @@ class TaskExecutor:
         return user_output
 
     @staticmethod
-    def _put_result(
-        queue: multiprocessing.Queue, result: list[Any], print_args: PrintArgs
-    ):
-        json_bytes = json.dumps(result, default=str, ensure_ascii=False).encode("utf-8")
-        json_bytes_size = len(json_bytes)
+    def _put_result(write_fd: int, result: Items, print_args: PrintArgs):
+        message: PipeResultMessage = {
+            "result": result,
+            "print_args": TaskExecutor._truncate_print_args(print_args),
+        }
 
-        shm = shared_memory.SharedMemory(create=True, size=json_bytes_size)
-        shm.buf[:json_bytes_size] = json_bytes
+        data = json.dumps(message, default=str, ensure_ascii=False).encode("utf-8")
+        length_bytes = len(data).to_bytes(PIPE_MSG_PREFIX_LENGTH, "big")
 
-        print_args_to_send = TaskExecutor._truncate_print_args(print_args)
-        queue.put(
-            {
-                "shm_name": shm.name,
-                "shm_size": json_bytes_size,  # stay exact, shm.size can round up for alignment
-                "print_args": print_args_to_send,
-            }
-        )
-
-        shm.close()
+        TaskExecutor._write_bytes(write_fd, length_bytes)
+        TaskExecutor._write_bytes(write_fd, data)
+        os.close(write_fd)
 
     @staticmethod
     def _put_error(
-        queue: multiprocessing.Queue,
+        write_fd: int,
         e: BaseException,
         stderr: str = "",
         print_args: PrintArgs = [],
     ):
-        error_dict = {
+        task_error_info: TaskErrorInfo = {
             "message": f"Process exited with code {e.code}"
             if isinstance(e, SystemExit)
             else str(e),
@@ -308,14 +328,17 @@ class TaskExecutor:
             "stderr": stderr,
         }
 
-        print_args_to_send = TaskExecutor._truncate_print_args(print_args)
+        message: PipeErrorMessage = {
+            "error": task_error_info,
+            "print_args": TaskExecutor._truncate_print_args(print_args),
+        }
 
-        queue.put(
-            {
-                "error": error_dict,
-                "print_args": print_args_to_send,
-            }
-        )
+        data = json.dumps(message, default=str, ensure_ascii=False).encode("utf-8")
+        length_bytes = len(data).to_bytes(PIPE_MSG_PREFIX_LENGTH, "big")
+
+        TaskExecutor._write_bytes(write_fd, length_bytes)
+        TaskExecutor._write_bytes(write_fd, data)
+        os.close(write_fd)
 
     # ========== print() ==========
 
@@ -460,3 +483,24 @@ class TaskExecutor:
             return original_import(name, *args, **kwargs)
 
         return safe_import
+
+    # ========== pipe I/O ==========
+
+    @staticmethod
+    def _read_exact_bytes(fd: int, n: int) -> bytes:
+        result = b""
+        while len(result) < n:
+            chunk = os.read(fd, n - len(result))
+            if not chunk:
+                raise EOFError("Pipe closed before reading all data")
+            result += chunk
+        return result
+
+    @staticmethod
+    def _write_bytes(fd: int, data: bytes):
+        total_written = 0
+        while total_written < len(data):
+            written = os.write(fd, data[total_written:])
+            if written == 0:
+                raise OSError("Write failed")
+            total_written += written
