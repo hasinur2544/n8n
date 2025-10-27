@@ -5,6 +5,7 @@ import {
 	ProjectRepository,
 	SharedWorkflowRepository,
 	WorkflowRepository,
+	WorkflowHistoryRepository,
 } from '@n8n/db';
 import { Container } from '@n8n/di';
 import type { WorkflowSharingRole } from '@n8n/permissions';
@@ -185,3 +186,33 @@ export async function getAllSharedWorkflows() {
 
 export const getWorkflowById = async (id: string) =>
 	await Container.get(WorkflowRepository).findOneBy({ id });
+
+/**
+ * Create a workflow history record for a workflow
+ * @param workflow workflow to create history for
+ * @param user user who created the version (optional)
+ */
+export async function createWorkflowHistory(workflow: IWorkflowDb, user?: User): Promise<void> {
+	await Container.get(WorkflowHistoryRepository).insert({
+		workflowId: workflow.id,
+		versionId: workflow.versionId,
+		nodes: workflow.nodes,
+		connections: workflow.connections,
+		authors: user?.email ?? 'test@example.com',
+	});
+}
+
+/**
+ * Set the active version for a workflow
+ * @param workflowId workflow ID
+ * @param versionId version ID to set as active
+ */
+export async function setActiveVersion(workflowId: string, versionId: string): Promise<void> {
+	const workflowHistory = await Container.get(WorkflowHistoryRepository).findOneOrFail({
+		where: { workflowId, versionId },
+	});
+
+	await Container.get(WorkflowRepository).update(workflowId, {
+		activeVersion: workflowHistory,
+	});
+}

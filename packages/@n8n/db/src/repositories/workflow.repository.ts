@@ -91,7 +91,7 @@ export class WorkflowRepository extends Repository<WorkflowEntity> {
 	async findById(workflowId: string) {
 		return await this.findOne({
 			where: { id: workflowId },
-			relations: { shared: { project: { projectRelations: true } } },
+			relations: { shared: { project: { projectRelations: true } }, activeVersion: true },
 		});
 	}
 
@@ -723,11 +723,12 @@ export class WorkflowRepository extends Repository<WorkflowEntity> {
 	}
 
 	async deactivateAll() {
-		return await this.update({ active: true }, { active: false });
+		return await this.update({ active: true }, { active: false, activeVersion: null });
 	}
 
+	// We're planning to remove this command in V2, so for now just set activeVersion to null so that executions would use the current version
 	async activateAll() {
-		return await this.update({ active: false }, { active: true });
+		return await this.update({ active: false }, { active: true, activeVersion: null });
 	}
 
 	async findByActiveState(activeState: boolean) {
